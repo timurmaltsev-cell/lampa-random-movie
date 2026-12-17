@@ -73,7 +73,7 @@
             enabled: Boolean(saved.enabled),
             endpoint: saved.endpoint || 'https://openrouter.ai/api/v1/chat/completions',
             apiKey: saved.apiKey || '',
-            model: saved.model || 'google/gemini-2.0-flash-001'
+            model: saved.model || 'google/gemini-4-hydrogen'
         };
     }
 
