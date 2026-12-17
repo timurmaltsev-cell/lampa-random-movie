@@ -6,6 +6,7 @@
 
     var STORAGE_FILTERS = 'random_movie_filters_v2';
     var STORAGE_RATINGS = 'random_movie_ratings_v1';
+    var STORAGE_AI = 'random_movie_ai_v1';
 
     var TYPES = [
         { title: 'Фильм', value: 'movie' },
@@ -66,6 +67,20 @@
         Lampa.Storage.set(STORAGE_FILTERS, filters);
     }
 
+    function getAIConfig() {
+        var saved = Lampa.Storage.get(STORAGE_AI, {});
+        return {
+            enabled: Boolean(saved.enabled),
+            endpoint: saved.endpoint || 'https://openrouter.ai/api/v1/chat/completions',
+            apiKey: saved.apiKey || '',
+            model: saved.model || 'google/gemini-2.0-flash-001'
+        };
+    }
+
+    function saveAIConfig(cfg) {
+        Lampa.Storage.set(STORAGE_AI, cfg);
+    }
+
     function getRatings() {
         return Lampa.Storage.get(STORAGE_RATINGS, {});
     }
@@ -75,7 +90,8 @@
         ratings[movie.id] = {
             vote: vote,
             genres: movie.genre_ids || [],
-            title: movie.title || movie.name || ''
+            title: movie.title || movie.name || '',
+            year: (movie.release_date || movie.first_air_date || '').slice(0, 4)
         };
         Lampa.Storage.set(STORAGE_RATINGS, ratings);
     }
@@ -96,10 +112,10 @@
 
     function getFavoriteGenreIds() {
         var weights = getGenreWeights();
-        var list = Object.keys(weights)
+        return Object.keys(weights)
             .filter(function (gid) { return weights[gid] > 0; })
-            .sort(function (a, b) { return weights[b] - weights[a]; });
-        return list.slice(0, 3);
+            .sort(function (a, b) { return weights[b] - weights[a]; })
+            .slice(0, 3);
     }
 
     function findTitle(list, value) {
@@ -163,6 +179,9 @@
                 }
                 .rm-btn--dislike {
                     background: #8e2424;
+                }
+                .rm-btn--ai {
+                    background: #4a148c;
                 }
                 .rm-result {
                     display: flex;
@@ -271,11 +290,7 @@
             return Lampa.TMDB.api('discover/' + filters.type + '?' + params.join('&'));
         }
 
-        function fetchRandomMovie() {
-            Lampa.Loading.start(function () {
-                network.clear();
-            });
-
+        function fetchViaTMDB() {
             var useTaste = !filters.genres.length && Math.random() < 0.7;
 
             network.silent(buildQuery(1, useTaste), function (data) {
@@ -313,6 +328,103 @@
             });
         }
 
+        function searchTMDBByTitle(title, year, fallback) {
+            var params = [
+                'api_key=' + Lampa.TMDB.key(),
+                'language=' + Lampa.Storage.get('language', 'ru'),
+                'query=' + encodeURIComponent(title),
+                'include_adult=false'
+            ];
+            if (year) {
+                params.push((filters.type === 'tv' ? 'first_air_date_year=' : 'year=') + year);
+            }
+
+            var url = Lampa.TMDB.api('search/' + filters.type + '?' + params.join('&'));
+            network.silent(url, function (data) {
+                if (destroyed) return;
+                if (data && data.results && data.results.length) {
+                    Lampa.Loading.stop();
+                    currentMovie = data.results[0];
+                    render();
+                } else {
+                    fallback();
+                }
+            }, fallback);
+        }
+
+        function fetchViaAI() {
+            var ai = getAIConfig();
+            var ratings = getRatings();
+            var liked = [];
+            var disliked = [];
+            var watched = [];
+
+            Object.keys(ratings).forEach(function (id) {
+                var r = ratings[id];
+                var label = r.title + (r.year ? ' (' + r.year + ')' : '');
+                if (r.vote === 'like') liked.push(label);
+                else if (r.vote === 'dislike') disliked.push(label);
+                else if (r.vote === 'watched') watched.push(label);
+            });
+
+            var prompt = [
+                'Посоветуй 5 вариантов (' + (filters.type === 'tv' ? 'сериалы' : 'фильмы') + ').',
+                'Фильтры: жанры=' + formatMultiLabel(GENRES, filters.genres, 'любые') +
+                ', страны=' + formatMultiLabel(COUNTRIES, filters.countries, 'любые') +
+                ', рейтинг=' + (filters.rating ? 'от ' + filters.rating : 'любой') + '.',
+                liked.length ? 'Понравились: ' + liked.slice(-15).join(', ') + '.' : '',
+                disliked.length ? 'Не понравились: ' + disliked.slice(-15).join(', ') + '.' : '',
+                watched.length ? 'Уже видел (не предлагать): ' + watched.slice(-20).join(', ') + '.' : '',
+                'Верни ТОЛЬКО JSON-массив без markdown: [{"title":"Название на русском","year":"2020"}]'
+            ].filter(Boolean).join('\n');
+
+            $.ajax({
+                url: ai.endpoint,
+                type: 'POST',
+                contentType: 'application/json',
+                headers: {
+                    'Authorization': 'Bearer ' + ai.apiKey
+                },
+                data: JSON.stringify({
+                    model: ai.model,
+                    messages: [{ role: 'user', content: prompt }],
+                    temperature: 0.9
+                }),
+                success: function (res) {
+                    if (destroyed) return;
+                    try {
+                        var text = res.choices[0].message.content;
+                        var match = text.match(/\[[\s\S]*\]/);
+                        var list = JSON.parse(match ? match[0] : text);
+                        if (Array.isArray(list) && list.length) {
+                            var pick = list[Math.floor(Math.random() * list.length)];
+                            searchTMDBByTitle(pick.title, pick.year, fetchViaTMDB);
+                            return;
+                        }
+                    } catch (e) {}
+                    fetchViaTMDB();
+                },
+                error: function () {
+                    if (destroyed) return;
+                    Lampa.Noty.show('ИИ недоступен, подбираю через TMDB');
+                    fetchViaTMDB();
+                }
+            });
+        }
+
+        function fetchRandomMovie() {
+            Lampa.Loading.start(function () {
+                network.clear();
+            });
+
+            var ai = getAIConfig();
+            if (ai.enabled && ai.apiKey) {
+                fetchViaAI();
+            } else {
+                fetchViaTMDB();
+            }
+        }
+
         function pickFromResults(results) {
             var ratings = getRatings();
             var weights = getGenreWeights();
@@ -323,7 +435,6 @@
 
             var pool = unseen.length ? unseen : results;
 
-            // Считаем балл вкуса для каждого фильма из пула и выбираем из лучших
             var scored = pool.map(function (m) {
                 var score = 0;
                 if (Array.isArray(m.genre_ids)) {
@@ -336,7 +447,6 @@
 
             scored.sort(function (a, b) { return b.score - a.score; });
 
-            // Берём случайный из верхней половины лучших по вкусу
             var topCount = Math.max(1, Math.ceil(scored.length / 2));
             var idx = Math.floor(Math.random() * topCount);
             currentMovie = scored[idx].movie;
@@ -398,6 +508,81 @@
             });
         }
 
+        function openAISettings() {
+            var ai = getAIConfig();
+            var items = [
+                {
+                    title: 'ИИ-подбор: ' + (ai.enabled ? 'Включён' : 'Выключен'),
+                    action: 'toggle'
+                },
+                {
+                    title: 'API-ключ: ' + (ai.apiKey ? '••••' + ai.apiKey.slice(-4) : 'Не задан'),
+                    action: 'key'
+                },
+                {
+                    title: 'Модель: ' + ai.model,
+                    action: 'model'
+                },
+                {
+                    title: 'URL API: ' + ai.endpoint,
+                    action: 'endpoint'
+                }
+            ];
+
+            Lampa.Select.show({
+                title: 'Настройки ИИ-подбора',
+                items: items,
+                onSelect: function (item) {
+                    if (item.action === 'toggle') {
+                        ai.enabled = !ai.enabled;
+                        saveAIConfig(ai);
+                        render();
+                        Lampa.Controller.toggle('content');
+                    } else if (item.action === 'key') {
+                        Lampa.Input.edit({
+                            title: 'Введите API-ключ (OpenRouter / OpenAI)',
+                            value: ai.apiKey,
+                            free: true,
+                            nosave: true
+                        }, function (val) {
+                            ai.apiKey = (val || '').trim();
+                            if (ai.apiKey) ai.enabled = true;
+                            saveAIConfig(ai);
+                            render();
+                            Lampa.Controller.toggle('content');
+                        });
+                    } else if (item.action === 'model') {
+                        Lampa.Input.edit({
+                            title: 'Название модели',
+                            value: ai.model,
+                            free: true,
+                            nosave: true
+                        }, function (val) {
+                            if (val && val.trim()) ai.model = val.trim();
+                            saveAIConfig(ai);
+                            render();
+                            Lampa.Controller.toggle('content');
+                        });
+                    } else if (item.action === 'endpoint') {
+                        Lampa.Input.edit({
+                            title: 'URL OpenAI-совместимого API',
+                            value: ai.endpoint,
+                            free: true,
+                            nosave: true
+                        }, function (val) {
+                            if (val && val.trim()) ai.endpoint = val.trim();
+                            saveAIConfig(ai);
+                            render();
+                            Lampa.Controller.toggle('content');
+                        });
+                    }
+                },
+                onBack: function () {
+                    Lampa.Controller.toggle('content');
+                }
+            });
+        }
+
         function openMovieCard() {
             if (!currentMovie) return;
             Lampa.Activity.push({
@@ -414,12 +599,14 @@
         function render() {
             html.empty();
 
+            var ai = getAIConfig();
             var filtersRow = $('<div class="rm-filters"></div>');
 
             var btnType = $('<div class="rm-btn selector">Тип: ' + findTitle(TYPES, filters.type) + '</div>');
             var btnGenre = $('<div class="rm-btn selector">Жанр: ' + formatMultiLabel(GENRES, filters.genres, 'Любой') + '</div>');
             var btnCountry = $('<div class="rm-btn selector">Страна: ' + formatMultiLabel(COUNTRIES, filters.countries, 'Любая') + '</div>');
             var btnRating = $('<div class="rm-btn selector">Рейтинг: ' + findTitle(RATINGS, filters.rating) + '</div>');
+            var btnAI = $('<div class="rm-btn selector' + (ai.enabled && ai.apiKey ? ' rm-btn--ai' : '') + '">ИИ: ' + (ai.enabled && ai.apiKey ? 'Вкл' : 'Выкл') + '</div>');
             var btnSearch = $('<div class="rm-btn rm-btn--primary selector">Найти случайный</div>');
 
             btnType.on('hover:enter', function () {
@@ -434,11 +621,10 @@
             btnRating.on('hover:enter', function () {
                 openSingleSelect('Минимальный рейтинг', RATINGS, filters.rating, function (val) { filters.rating = val; });
             });
-            btnSearch.on('hover:enter', function () {
-                fetchRandomMovie();
-            });
+            btnAI.on('hover:enter', openAISettings);
+            btnSearch.on('hover:enter', fetchRandomMovie);
 
-            filtersRow.append(btnType, btnGenre, btnCountry, btnRating, btnSearch);
+            filtersRow.append(btnType, btnGenre, btnCountry, btnRating, btnAI, btnSearch);
             html.append(filtersRow);
 
             if (currentMovie) {
