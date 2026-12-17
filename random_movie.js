@@ -4,7 +4,8 @@
     if (window.lampa_random_movie_ready) return;
     window.lampa_random_movie_ready = true;
 
-    var STORAGE_KEY = 'random_movie_filters';
+    var STORAGE_FILTERS = 'random_movie_filters_v2';
+    var STORAGE_RATINGS = 'random_movie_ratings_v1';
 
     var TYPES = [
         { title: 'Фильм', value: 'movie' },
@@ -12,7 +13,6 @@
     ];
 
     var GENRES = [
-        { title: 'Любой жанр', value: '' },
         { title: 'Боевик', value: '28', tv: '10759' },
         { title: 'Приключения', value: '12', tv: '10759' },
         { title: 'Мультфильм', value: '16' },
@@ -31,7 +31,6 @@
     ];
 
     var COUNTRIES = [
-        { title: 'Любая страна', value: '' },
         { title: 'Россия', value: 'RU' },
         { title: 'США', value: 'US' },
         { title: 'Великобритания', value: 'GB' },
@@ -54,17 +53,53 @@
     ];
 
     function getFilters() {
-        var saved = Lampa.Storage.get(STORAGE_KEY, {});
+        var saved = Lampa.Storage.get(STORAGE_FILTERS, {});
         return {
             type: saved.type || 'movie',
-            genre: saved.genre || '',
-            country: saved.country || '',
+            genres: Array.isArray(saved.genres) ? saved.genres : [],
+            countries: Array.isArray(saved.countries) ? saved.countries : [],
             rating: saved.rating || ''
         };
     }
 
     function saveFilters(filters) {
-        Lampa.Storage.set(STORAGE_KEY, filters);
+        Lampa.Storage.set(STORAGE_FILTERS, filters);
+    }
+
+    function getRatings() {
+        return Lampa.Storage.get(STORAGE_RATINGS, {});
+    }
+
+    function setMovieRating(movie, vote) {
+        var ratings = getRatings();
+        ratings[movie.id] = {
+            vote: vote,
+            genres: movie.genre_ids || [],
+            title: movie.title || movie.name || ''
+        };
+        Lampa.Storage.set(STORAGE_RATINGS, ratings);
+    }
+
+    function getGenreWeights() {
+        var ratings = getRatings();
+        var weights = {};
+        Object.keys(ratings).forEach(function (id) {
+            var item = ratings[id];
+            var delta = item.vote === 'like' ? 1 : (item.vote === 'dislike' ? -1 : 0);
+            if (!delta || !Array.isArray(item.genres)) return;
+            item.genres.forEach(function (gid) {
+                weights[gid] = (weights[gid] || 0) + delta;
+            });
+        });
+        return weights;
+    }
+
+    function getFavoriteGenreIds() {
+        var weights = getGenreWeights();
+        var list = Object.keys(weights)
+            .filter(function (gid) { return weights[gid] > 0; })
+            .sort(function (a, b) { return weights[b] - weights[a]; });
+        return list.slice(0, 3);
     }
 
     function findTitle(list, value) {
@@ -74,6 +109,18 @@
         return list[0].title;
     }
 
+    function formatMultiLabel(list, selectedValues, emptyLabel) {
+        if (!selectedValues || !selectedValues.length) return emptyLabel;
+        var titles = [];
+        for (var i = 0; i < list.length; i++) {
+            if (selectedValues.indexOf(list[i].value) !== -1) {
+                titles.push(list[i].title);
+            }
+        }
+        if (titles.length <= 2) return titles.join(', ');
+        return titles.slice(0, 2).join(', ') + ' +' + (titles.length - 2);
+    }
+
     function addStyles() {
         var css = `
             <style id="random-movie-style">
@@ -81,7 +128,7 @@
                     padding: 1.5em 2em;
                     display: flex;
                     flex-direction: column;
-                    gap: 1.5em;
+                    gap: 1.4em;
                 }
                 .rm-filters {
                     display: flex;
@@ -92,9 +139,9 @@
                 .rm-btn {
                     background: rgba(255, 255, 255, 0.1);
                     color: #fff;
-                    padding: 0.8em 1.3em;
+                    padding: 0.75em 1.2em;
                     border-radius: 0.5em;
-                    font-size: 1.05em;
+                    font-size: 1.02em;
                     cursor: pointer;
                     transition: background 0.15s, transform 0.15s;
                 }
@@ -110,6 +157,12 @@
                 .rm-btn--primary.focus {
                     background: #fff;
                     color: #e50914;
+                }
+                .rm-btn--active {
+                    background: #2e7d32;
+                }
+                .rm-btn--dislike {
+                    background: #8e2424;
                 }
                 .rm-result {
                     display: flex;
@@ -142,21 +195,23 @@
                     line-height: 1.2;
                 }
                 .rm-meta {
-                    font-size: 1.1em;
-                    opacity: 0.8;
+                    font-size: 1.05em;
+                    opacity: 0.85;
                     display: flex;
+                    flex-wrap: wrap;
                     gap: 1.2em;
                 }
                 .rm-overview {
-                    font-size: 1.05em;
+                    font-size: 1.02em;
                     line-height: 1.45;
                     opacity: 0.9;
                     max-width: 55em;
                 }
                 .rm-actions {
                     display: flex;
-                    gap: 1em;
-                    margin-top: 0.5em;
+                    flex-wrap: wrap;
+                    gap: 0.8em;
+                    margin-top: 0.4em;
                 }
                 .rm-empty {
                     font-size: 1.2em;
@@ -178,7 +233,7 @@
         var currentMovie = null;
         var destroyed = false;
 
-        function buildQuery(page) {
+        function buildQuery(page, useTasteGenres) {
             var params = [
                 'api_key=' + Lampa.TMDB.key(),
                 'language=' + Lampa.Storage.get('language', 'ru'),
@@ -187,20 +242,25 @@
                 'page=' + page
             ];
 
-            if (filters.genre) {
-                var genreObj = null;
-                for (var i = 0; i < GENRES.length; i++) {
-                    if (GENRES[i].value === filters.genre) {
-                        genreObj = GENRES[i];
-                        break;
+            if (filters.genres.length) {
+                var mappedGenres = filters.genres.map(function (val) {
+                    for (var i = 0; i < GENRES.length; i++) {
+                        if (GENRES[i].value === val) {
+                            return (filters.type === 'tv' && GENRES[i].tv) ? GENRES[i].tv : val;
+                        }
                     }
+                    return val;
+                });
+                params.push('with_genres=' + mappedGenres.join('|'));
+            } else if (useTasteGenres) {
+                var favs = getFavoriteGenreIds();
+                if (favs.length) {
+                    params.push('with_genres=' + favs.join('|'));
                 }
-                var genreId = (filters.type === 'tv' && genreObj && genreObj.tv) ? genreObj.tv : filters.genre;
-                params.push('with_genres=' + genreId);
             }
 
-            if (filters.country) {
-                params.push('with_origin_country=' + filters.country);
+            if (filters.countries.length) {
+                params.push('with_origin_country=' + filters.countries.join('|'));
             }
 
             if (filters.rating) {
@@ -216,7 +276,9 @@
                 network.clear();
             });
 
-            network.silent(buildQuery(1), function (data) {
+            var useTaste = !filters.genres.length && Math.random() < 0.7;
+
+            network.silent(buildQuery(1, useTaste), function (data) {
                 if (destroyed) return;
                 var totalPages = Math.min(data.total_pages || 0, 500);
 
@@ -232,7 +294,7 @@
                     Lampa.Loading.stop();
                     pickFromResults(data.results);
                 } else {
-                    network.silent(buildQuery(randomPage), function (pageData) {
+                    network.silent(buildQuery(randomPage, useTaste), function (pageData) {
                         if (destroyed) return;
                         Lampa.Loading.stop();
                         if (pageData.results && pageData.results.length) {
@@ -252,12 +314,36 @@
         }
 
         function pickFromResults(results) {
-            var idx = Math.floor(Math.random() * results.length);
-            currentMovie = results[idx];
+            var ratings = getRatings();
+            var weights = getGenreWeights();
+
+            var unseen = results.filter(function (m) {
+                return !ratings[m.id];
+            });
+
+            var pool = unseen.length ? unseen : results;
+
+            // Считаем балл вкуса для каждого фильма из пула и выбираем из лучших
+            var scored = pool.map(function (m) {
+                var score = 0;
+                if (Array.isArray(m.genre_ids)) {
+                    m.genre_ids.forEach(function (gid) {
+                        score += (weights[gid] || 0);
+                    });
+                }
+                return { movie: m, score: score };
+            });
+
+            scored.sort(function (a, b) { return b.score - a.score; });
+
+            // Берём случайный из верхней половины лучших по вкусу
+            var topCount = Math.max(1, Math.ceil(scored.length / 2));
+            var idx = Math.floor(Math.random() * topCount);
+            currentMovie = scored[idx].movie;
             render();
         }
 
-        function openSelect(title, items, currentValue, onSelect) {
+        function openSingleSelect(title, items, currentValue, onSelect) {
             var selectItems = items.map(function (item) {
                 return {
                     title: item.title,
@@ -275,6 +361,38 @@
                     render();
                 },
                 onBack: function () {
+                    Lampa.Controller.toggle('content');
+                }
+            });
+        }
+
+        function openMultiSelect(title, items, selectedArray, onSave) {
+            var current = selectedArray.slice();
+
+            var selectItems = items.map(function (item) {
+                return {
+                    title: item.title,
+                    value: item.value,
+                    checkbox: true,
+                    checked: current.indexOf(item.value) !== -1
+                };
+            });
+
+            Lampa.Select.show({
+                title: title + ' (выбор нескольких)',
+                items: selectItems,
+                onCheck: function (item) {
+                    var idx = current.indexOf(item.value);
+                    if (item.checked && idx === -1) {
+                        current.push(item.value);
+                    } else if (!item.checked && idx !== -1) {
+                        current.splice(idx, 1);
+                    }
+                    onSave(current);
+                    saveFilters(filters);
+                },
+                onBack: function () {
+                    render();
                     Lampa.Controller.toggle('content');
                 }
             });
@@ -299,22 +417,22 @@
             var filtersRow = $('<div class="rm-filters"></div>');
 
             var btnType = $('<div class="rm-btn selector">Тип: ' + findTitle(TYPES, filters.type) + '</div>');
-            var btnGenre = $('<div class="rm-btn selector">Жанр: ' + findTitle(GENRES, filters.genre) + '</div>');
-            var btnCountry = $('<div class="rm-btn selector">Страна: ' + findTitle(COUNTRIES, filters.country) + '</div>');
+            var btnGenre = $('<div class="rm-btn selector">Жанр: ' + formatMultiLabel(GENRES, filters.genres, 'Любой') + '</div>');
+            var btnCountry = $('<div class="rm-btn selector">Страна: ' + formatMultiLabel(COUNTRIES, filters.countries, 'Любая') + '</div>');
             var btnRating = $('<div class="rm-btn selector">Рейтинг: ' + findTitle(RATINGS, filters.rating) + '</div>');
             var btnSearch = $('<div class="rm-btn rm-btn--primary selector">Найти случайный</div>');
 
             btnType.on('hover:enter', function () {
-                openSelect('Тип контента', TYPES, filters.type, function (val) { filters.type = val; });
+                openSingleSelect('Тип контента', TYPES, filters.type, function (val) { filters.type = val; });
             });
             btnGenre.on('hover:enter', function () {
-                openSelect('Жанр', GENRES, filters.genre, function (val) { filters.genre = val; });
+                openMultiSelect('Жанры', GENRES, filters.genres, function (vals) { filters.genres = vals; });
             });
             btnCountry.on('hover:enter', function () {
-                openSelect('Страна', COUNTRIES, filters.country, function (val) { filters.country = val; });
+                openMultiSelect('Страны', COUNTRIES, filters.countries, function (vals) { filters.countries = vals; });
             });
             btnRating.on('hover:enter', function () {
-                openSelect('Минимальный рейтинг', RATINGS, filters.rating, function (val) { filters.rating = val; });
+                openSingleSelect('Минимальный рейтинг', RATINGS, filters.rating, function (val) { filters.rating = val; });
             });
             btnSearch.on('hover:enter', function () {
                 fetchRandomMovie();
@@ -332,6 +450,9 @@
                     ? Lampa.TMDB.image('t/p/w500' + currentMovie.poster_path)
                     : './img/img_broken.svg';
 
+                var userRatings = getRatings();
+                var myVote = userRatings[currentMovie.id] ? userRatings[currentMovie.id].vote : '';
+
                 var resultBox = $('<div class="rm-result"></div>');
                 var posterEl = $('<div class="rm-poster"><img src="' + posterUrl + '" /></div>');
                 var infoEl = $('<div class="rm-info"></div>');
@@ -346,18 +467,40 @@
                 infoEl.append('<div class="rm-overview">' + (currentMovie.overview || 'Описание отсутствует.') + '</div>');
 
                 var actionsEl = $('<div class="rm-actions"></div>');
-                var btnWatch = $('<div class="rm-btn rm-btn--primary selector">Смотреть (открыть карточку)</div>');
+                var btnWatch = $('<div class="rm-btn rm-btn--primary selector">Смотреть</div>');
                 var btnNext = $('<div class="rm-btn selector">Другой вариант</div>');
+                var btnLike = $('<div class="rm-btn selector' + (myVote === 'like' ? ' rm-btn--active' : '') + '">👍 Нравится</div>');
+                var btnDislike = $('<div class="rm-btn selector' + (myVote === 'dislike' ? ' rm-btn--dislike' : '') + '">👎 Не нравится</div>');
+                var btnWatched = $('<div class="rm-btn selector' + (myVote === 'watched' ? ' rm-btn--active' : '') + '">✓ Уже видел</div>');
 
                 btnWatch.on('hover:enter', openMovieCard);
                 btnNext.on('hover:enter', fetchRandomMovie);
+                btnLike.on('hover:enter', function () {
+                    setMovieRating(currentMovie, 'like');
+                    Lampa.Noty.show('Оценка сохранена: учтём в следующих подборках');
+                    render();
+                });
+                btnDislike.on('hover:enter', function () {
+                    setMovieRating(currentMovie, 'dislike');
+                    Lampa.Noty.show('Скрыто: подбираем другой вариант');
+                    fetchRandomMovie();
+                });
+                btnWatched.on('hover:enter', function () {
+                    setMovieRating(currentMovie, 'watched');
+                    Lampa.Noty.show('Отмечено как просмотренное');
+                    fetchRandomMovie();
+                });
 
-                actionsEl.append(btnWatch, btnNext);
+                actionsEl.append(btnWatch, btnNext, btnLike, btnDislike, btnWatched);
                 infoEl.append(actionsEl);
                 resultBox.append(posterEl, infoEl);
                 html.append(resultBox);
             } else {
-                html.append('<div class="rm-empty">Выберите фильтры и нажмите «Найти случайный»</div>');
+                var ratedCount = Object.keys(getRatings()).length;
+                var hint = ratedCount
+                    ? 'Оценено фильмов: ' + ratedCount + '. Нажмите «Найти случайный».'
+                    : 'Выберите фильтры и нажмите «Найти случайный».';
+                html.append('<div class="rm-empty">' + hint + '</div>');
             }
 
             Lampa.Controller.collectionSet(scroll.render());
