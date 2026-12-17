@@ -404,9 +404,10 @@
                     } catch (e) {}
                     fetchViaTMDB();
                 },
-                error: function () {
+                error: function (xhr) {
                     if (destroyed) return;
-                    Lampa.Noty.show('ИИ недоступен, подбираю через TMDB');
+                    var code = xhr ? xhr.status : 0;
+                    Lampa.Noty.show('ИИ ошибка (' + code + '), подбираю через TMDB');
                     fetchViaTMDB();
                 }
             });
