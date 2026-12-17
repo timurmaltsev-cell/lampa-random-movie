@@ -525,6 +525,14 @@
                     action: 'model'
                 },
                 {
+                    title: 'Провайдер: DeepSeek (РФ без VPN)',
+                    action: 'preset_deepseek'
+                },
+                {
+                    title: 'Провайдер: OpenRouter',
+                    action: 'preset_openrouter'
+                },
+                {
                     title: 'URL API: ' + ai.endpoint,
                     action: 'endpoint'
                 }
@@ -564,6 +572,20 @@
                             render();
                             Lampa.Controller.toggle('content');
                         });
+                    } else if (item.action === 'preset_deepseek') {
+                        ai.endpoint = 'https://api.deepseek.com/v1/chat/completions';
+                        ai.model = 'deepseek-chat';
+                        saveAIConfig(ai);
+                        Lampa.Noty.show('Выбран DeepSeek (deepseek-chat)');
+                        render();
+                        Lampa.Controller.toggle('content');
+                    } else if (item.action === 'preset_openrouter') {
+                        ai.endpoint = 'https://openrouter.ai/api/v1/chat/completions';
+                        ai.model = 'google/gemini-4-hydrogen';
+                        saveAIConfig(ai);
+                        Lampa.Noty.show('Выбран OpenRouter');
+                        render();
+                        Lampa.Controller.toggle('content');
                     } else if (item.action === 'endpoint') {
                         Lampa.Input.edit({
                             title: 'URL OpenAI-совместимого API',
